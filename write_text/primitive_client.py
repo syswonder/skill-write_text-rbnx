@@ -95,6 +95,24 @@ def _binding(channel, contract_id: str) -> Binding:
     )
 
 
+def _stub_name(service_name: str) -> str:
+    """Map Atlas's fully-qualified gRPC service name to its Python stub class.
+
+    Atlas returns ``robonix.contracts.<Service>``; generated Python classes
+    drop the proto package prefix, so only the last name segment is used.
+    """
+    return f"{service_name.rsplit('.', 1)[-1]}Stub"
+
+
+def _rpc_name(method_path: str) -> str:
+    """Map Atlas's full gRPC method path to the stub's attribute name.
+
+    Atlas returns ``/robonix.contracts.<Service>/<Method>``; generated Python
+    stubs expose the RPC as an attribute named only ``<Method>``.
+    """
+    return method_path.rsplit("/", 1)[-1]
+
+
 def resolve_endpoints(
     skill,
     *,
@@ -175,7 +193,7 @@ class PrimitiveClient:
                 self._channels[binding.endpoint] = channel
 
             module = _pb2_grpc()
-            stub_name = f"{binding.service_name}Stub"
+            stub_name = _stub_name(binding.service_name)
             stub_class = getattr(module, stub_name, None)
             if stub_class is None:
                 available = sorted(
@@ -184,10 +202,12 @@ class PrimitiveClient:
                 raise PrimitiveCallError(
                     f"generated stub {stub_name!r} not found; available: {available}"
                 )
-            rpc = getattr(stub_class(channel), binding.method, None)
+            rpc_name = _rpc_name(binding.method)
+            rpc = getattr(stub_class(channel), rpc_name, None)
             if rpc is None:
                 raise PrimitiveCallError(
-                    f"generated stub {stub_name!r} has no RPC {binding.method!r}"
+                    f"generated stub {stub_name!r} has no RPC {binding.method!r} "
+                    f"(attribute {rpc_name!r})"
                 )
             self._rpcs[key] = rpc
             return rpc

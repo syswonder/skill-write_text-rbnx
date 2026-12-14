@@ -123,7 +123,7 @@ Per-call MCP fields override the config. Numeric fields use `0` as the
 "use configured default" sentinel; a negative configured `origin_y` selects
 the default top-aligned layout.
 
-Speed, acceleration, deceleration, and jerk are **not** skill config. They
+Speed, acceleration, deceleration, and jerk are not skill config. They
 are global PLC parameters; set them once with `plotter_set_params` and they
 survive every write.
 
