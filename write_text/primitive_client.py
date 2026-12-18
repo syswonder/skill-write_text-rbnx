@@ -1,18 +1,27 @@
 # SPDX-License-Identifier: MIT
-"""Atlas discovery + gRPC calls to the plotter primitive.
+"""Atlas discovery + gRPC calls to the hdu_cass_plc primitive.
 
-The text skill never touches PLC sockets. It resolves the three primitive
+The skill never touches PLC sockets. It resolves the two moving primitive
 contracts through Atlas, then calls the generated gRPC stubs:
 
-    robonix/primitive/plotter/trajectory
-    robonix/primitive/plotter/home
-    robonix/primitive/plotter/geometry
+    robonix/primitive/hdu_cass_plc/move
+    robonix/primitive/hdu_cass_plc/home
 
-The mirrored contract files under ``capabilities/primitive/plotter``
-exist only so codegen emits these stubs. They are not declared as
-provided capabilities. Global motion parameters are owned by the
-primitive (MCP ``plotter_set_params``); this skill does not push
-SET_PARAM per job.
+The mirrored contract files under ``capabilities/primitive/hdu_cass_plc``
+exist only so codegen emits these stubs. They are not declared as provided
+capabilities.
+
+Motion is point-by-point: ``hdu_cass_plc`` has no trajectory contract, so
+``run_trajectory`` loops over the planned (x, y, z) waypoints and sends one
+MCS ``move`` per point. Each ``move`` blocks until the PLC acknowledges
+arrival. On any failed point the loop stops and never retries: the protocol
+has no STOP, and retrying could duplicate a pen-down stroke.
+
+Geometry (drawable area + pen heights) is no longer a primitive contract;
+the skill reads it from the deployment repository's ``config/plotter.yaml``
+on activation (see ``geometry.plotter_config``). The primitive's MCP tools
+(``power_on`` / ``power_off`` / ``move`` / ``home`` / ``get_state``) remain
+owned by the primitive and are never called by this skill for setup.
 """
 from __future__ import annotations
 
@@ -27,11 +36,15 @@ import grpc
 from robonix_api import ATLAS
 from robonix_api.atlas_types import GrpcParams, Transport
 
+from .geometry import plotter_config
+
 REQUIRED_CONTRACTS = {
-    "trajectory": "robonix/primitive/plotter/trajectory",
-    "home": "robonix/primitive/plotter/home",
-    "geometry": "robonix/primitive/plotter/geometry",
+    "move": "robonix/primitive/hdu_cass_plc/move",
+    "home": "robonix/primitive/hdu_cass_plc/home",
 }
+
+# MCS coordinate system id in hdu_cass_plc (1 = x,y,z mm + rx,ry,rz deg).
+_COORD_MCS = 1
 
 
 class PrimitiveDiscoveryError(RuntimeError):
@@ -51,7 +64,7 @@ class Binding:
 
 @dataclass(frozen=True)
 class Geometry:
-    """Authoritative machine geometry reported by the plotter primitive."""
+    """Machine geometry read from config/plotter.yaml."""
 
     x_min: float
     x_max: float
@@ -59,6 +72,26 @@ class Geometry:
     y_max: float
     z_up: float
     z_down: float
+
+
+@dataclass(frozen=True)
+class HomeResult:
+    """Normalised result of the primitive ``home`` call."""
+
+    success: bool
+    message: str = ""
+    elapsed_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class TrajectoryResult:
+    """Normalised result of the point-by-point trajectory loop."""
+
+    success: bool
+    message: str = ""
+    points_accepted: int = 0
+    points_completed: int = 0
+    elapsed_s: float = 0.0
 
 
 @lru_cache(maxsize=None)
@@ -75,11 +108,11 @@ def _generated_module(names: tuple[str, ...]):
 
 
 def _pb2():
-    return _generated_module(("plotter_pb2", "robonix_contracts_pb2"))
+    return _generated_module(("hdu_cass_plc_pb2", "robonix_contracts_pb2"))
 
 
 def _pb2_grpc():
-    return _generated_module(("robonix_contracts_pb2_grpc", "plotter_pb2_grpc"))
+    return _generated_module(("robonix_contracts_pb2_grpc", "hdu_cass_plc_pb2_grpc"))
 
 
 def _binding(channel, contract_id: str) -> Binding:
@@ -158,9 +191,27 @@ def resolve_endpoints(
                 for key in missing
             )
             raise PrimitiveDiscoveryError(
-                f"plotter primitive contracts not available: {detail}"
+                f"hdu_cass_plc primitive contracts not available: {detail}"
             )
         time.sleep(min(max(0.05, poll_s), remaining))
+
+
+def _describe_failure(label: str, response) -> str:
+    """One-line failure description mirrored from the primitive response."""
+    te = getattr(response, "transport_error", 0)
+    status = getattr(response, "plc_status", -1)
+    err = getattr(response, "plc_err", 0)
+    detail = getattr(response, "limit_detail", "") or ""
+    parts = [f"{label} failed: transport_error={te}, plc_status={status}, plc_err={err}"]
+    if detail:
+        parts.append(detail)
+    return "; ".join(parts)
+
+
+def _is_ok(response) -> bool:
+    return bool(getattr(response, "transport_ok", False)) and int(
+        getattr(response, "plc_status", -1)
+    ) == 0
 
 
 class PrimitiveClient:
@@ -218,64 +269,109 @@ class PrimitiveClient:
         value = float(timeout_s)
         return value if value > 0.0 else self._default_timeout
 
-    def run_trajectory(self, waypoints, *, timeout_s: float | None = None):
-        """Execute ``(x, y, z)`` waypoints through the primitive.
+    def move(self, x: float, y: float, z: float, *, timeout_s: float | None = None):
+        """Move to one MCS point ``(x, y, z)`` in millimetres.
 
-        The PLC has no per-point motion profile: the global speed,
-        acceleration, and pen heights are whatever was last set through
-        the primitive's ``set_params`` contract. This skill never changes
-        them, so a user-selected profile survives every write.
+        ``target_host`` / ``target_port`` stay empty so the primitive uses
+        the PLC target configured in ``config/workcell.yaml``.
         """
         pb2 = _pb2()
-        request = pb2.Trajectory_Request()
-        for waypoint in waypoints:
-            request.waypoints.add(
-                x=float(waypoint.x),
-                y=float(waypoint.y),
-                z=float(waypoint.z),
-            )
+        request = pb2.Move_Request(
+            coord_system=_COORD_MCS,
+            position=[float(x), float(y), float(z)],
+        )
         try:
-            return self._rpc("trajectory")(
-                request, timeout=self._timeout(timeout_s)
-            )
+            return self._rpc("move")(request, timeout=self._timeout(timeout_s))
         except grpc.RpcError as exc:
             raise PrimitiveCallError(
-                f"trajectory call failed: {_rpc_error(exc)}"
+                f"move call failed: {_rpc_error(exc)}"
             ) from exc
 
-    def home(self, *, timeout_s: float | None = None):
+    def run_trajectory(self, waypoints, *, timeout_s: float | None = None):
+        """Execute ``(x, y, z)`` waypoints as one ``move`` per point.
+
+        Returns a :class:`TrajectoryResult`. A failed point stops the loop
+        immediately; the pen stays where it stopped and nothing is retried.
+        """
+        started = time.monotonic()
+        points = list(waypoints)
+        accepted = len(points)
+        completed = 0
+        for index, waypoint in enumerate(points, 1):
+            try:
+                response = self.move(
+                    float(waypoint.x),
+                    float(waypoint.y),
+                    float(waypoint.z),
+                    timeout_s=timeout_s,
+                )
+            except PrimitiveCallError as exc:
+                return TrajectoryResult(
+                    success=False,
+                    message=(
+                        f"move failed at waypoint {index}/{accepted}: {exc}"
+                    ),
+                    points_accepted=accepted,
+                    points_completed=completed,
+                    elapsed_s=time.monotonic() - started,
+                )
+            if not _is_ok(response):
+                return TrajectoryResult(
+                    success=False,
+                    message=(
+                        f"{_describe_failure(f'move (waypoint {index}/{accepted})', response)}"
+                    ),
+                    points_accepted=accepted,
+                    points_completed=completed,
+                    elapsed_s=time.monotonic() - started,
+                )
+            completed += 1
+        return TrajectoryResult(
+            success=True,
+            message=f"moved {completed} waypoints",
+            points_accepted=accepted,
+            points_completed=completed,
+            elapsed_s=time.monotonic() - started,
+        )
+
+    def home(self, *, timeout_s: float | None = None) -> HomeResult:
         pb2 = _pb2()
         try:
-            return self._rpc("home")(pb2.Home_Request(), timeout=self._timeout(timeout_s))
+            response = self._rpc("home")(
+                pb2.Home_Request(), timeout=self._timeout(timeout_s)
+            )
         except grpc.RpcError as exc:
             raise PrimitiveCallError(f"home call failed: {_rpc_error(exc)}") from exc
+        if not _is_ok(response):
+            return HomeResult(
+                success=False,
+                message=_describe_failure("home", response),
+                elapsed_s=float(getattr(response, "elapsed_s", 0.0)),
+            )
+        return HomeResult(
+            success=True,
+            message="homed",
+            elapsed_s=float(getattr(response, "elapsed_s", 0.0)),
+        )
 
     def get_geometry(self, *, timeout_s: float | None = None) -> Geometry:
-        """Read the machine geometry once: drawable area + pen heights.
+        """Read the machine geometry: drawable area + pen heights.
 
-        Static configuration, not feedback: the PLC has no readback, so
-        this only differs between machines when the primitive config does.
+        Static configuration from the deployment repository's
+        ``config/plotter.yaml`` (the new primitive has no geometry contract).
+        ``timeout_s`` is accepted for call-site compatibility and ignored.
         """
-        pb2 = _pb2()
         try:
-            response = self._rpc("geometry")(
-                pb2.Geometry_Request(), timeout=self._timeout(timeout_s)
-            )
-        except grpc.RpcError as exc:
-            raise PrimitiveCallError(
-                f"geometry call failed: {_rpc_error(exc)}"
-            ) from exc
-        if not response.success:
-            raise PrimitiveCallError(
-                f"geometry call rejected: {response.message or 'unknown error'}"
-            )
+            geo, _ = plotter_config.load()
+        except plotter_config.PlotterConfigError as exc:
+            raise PrimitiveCallError(str(exc)) from exc
         return Geometry(
-            x_min=float(response.x_min),
-            x_max=float(response.x_max),
-            y_min=float(response.y_min),
-            y_max=float(response.y_max),
-            z_up=float(response.z_up),
-            z_down=float(response.z_down),
+            x_min=geo.x_min,
+            x_max=geo.x_max,
+            y_min=geo.y_min,
+            y_max=geo.y_max,
+            z_up=geo.z_up,
+            z_down=geo.z_down,
         )
 
     def close(self) -> None:

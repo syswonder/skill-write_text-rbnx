@@ -8,13 +8,16 @@
 # Everything is millimetres, matching the PLC and the paper frame.
 
 config:
-  # Workspace geometry (drawable area + pen heights) is authoritative in the
-  # plotter primitive and is read from its `geometry` contract on activation.
-  # It is NOT configured here; a `workspace:` mapping in config is only a
-  # fallback used when that contract is unreachable (the skill logs an error).
+  # Workspace geometry (drawable area + pen heights) is read on activation
+  # from the deployment repository's config/plotter.yaml (template:
+  # config/plotter.example.yaml, also shipped in this repo). It is NOT
+  # configured here; an optional `workspace:` mapping in config is only a
+  # fallback used when that file is missing or malformed (the skill logs an
+  # error) and accepts keys:
+  #   x_min, x_max, y_min, y_max, z_up, z_down  (all floats, default 0.0)
 
   # ── write_text defaults ────────────────────────────────────────────
-  # float mm > 0, default: 10.0. Cap height of the text.
+  # float mm >= 2.0, default: 10.0. Cap height of the text.
   font_size_mm: 10.0
 
   # float multiplier >= 1.0, default: 1.5. Baseline-to-baseline distance
@@ -32,16 +35,14 @@ config:
   # flow downward. A value >= 0 is the baseline of the first line.
   origin_y: -1.0
 
-  # ── motion profile ─────────────────────────────────────────────────
-  # Speed, acceleration, deceleration, and jerk are NOT skill config:
-  # they are global PLC parameters owned by the plotter primitive. Set
-  # them with the primitive's plotter_set_params MCP tool (or
-  # robonix/primitive/plotter/set_params) before writing. This skill only
-  # sends waypoints, so a user-selected profile survives every job.
+  # ── motion ─────────────────────────────────────────────────────────
+  # The hdu_cass_plc primitive has no speed parameter: motion speed and
+  # acceleration are PLC-side constants. This skill only sends one MCS
+  # `move` per waypoint, blocking until PLC ACK.
   #
-  # Pen heights below (workspace.z_up/z_down) are planning geometry: the
-  # skill encodes them into each waypoint's z, because the PLC uses the
-  # per-point z rather than its own configured pen heights.
+  # Pen heights (z_up/z_down) are planning geometry: they come from
+  # config/plotter.yaml (never from a per-call workspace) and are encoded into
+  # each waypoint's z.
 
   # bool, default: false. If true, run the primitive home routine after
   # every successful write_text. The per-call auto_home flag ORs with
@@ -56,7 +57,8 @@ config:
   # int, default: 50000. Reject a plan larger than this before moving.
   max_points: 50000
 
-  # float seconds, default: 600.0. Budget for the whole trajectory and
-  # homing gRPC calls. The primitive estimates per-point timeouts on top
-  # of this; a single job is still bounded by the PLC ACK.
+  # float seconds, default: 600.0. Timeout applied to each move RPC and to
+  # the home RPC; a job with N waypoints can take up to N × this value (the
+  # primitive also has its own per-move ACK timeout). The key name is retained
+  # for compatibility with existing deployment manifests.
   trajectory_timeout_s: 600.0

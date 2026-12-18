@@ -10,7 +10,7 @@ from write_text.text import TextError, TextOptions, layout_text
 
 
 def _layout(text: str, *, workspace: Workspace | None = None, **kwargs):
-    ws = workspace or Workspace()
+    ws = workspace or Workspace(x_min=0.0, x_max=180.0, y_min=0.0, y_max=150.0, z_up=-46.0, z_down=-50.0)
     return layout_text(text, TextOptions(workspace=ws, **kwargs))
 
 
@@ -48,7 +48,7 @@ def test_default_origin_is_top_aligned_and_inside_the_paper():
     assert 0.0 <= min(ys) and max(ys) <= 150.0
 
 
-def test_hanzi_are_supported_by_the_sdk_table():
+def test_hanzi_are_supported_by_the_vendored_table():
     from write_text.geometry import hanzi_data
 
     if "你" not in hanzi_data.GLYPHS:
@@ -65,7 +65,7 @@ def test_punctuation_is_rejected_with_a_clear_error():
         _layout("A!")
 
 
-def test_font_size_below_the_sdk_minimum_is_rejected():
+def test_font_size_below_the_minimum_is_rejected():
     with pytest.raises(TextError):
         _layout("A", font_size_mm=1.0)
 
@@ -76,14 +76,14 @@ def test_origin_x_outside_the_workspace_is_rejected():
 
 
 def test_text_that_does_not_fit_the_paper_is_rejected():
-    ws = Workspace(x_min=0.0, x_max=20.0, y_min=0.0, y_max=15.0)
+    ws = Workspace(x_min=0.0, x_max=20.0, y_min=0.0, y_max=15.0, z_up=-46.0, z_down=-50.0)
     with pytest.raises(TextError):
         _layout("AAAAAAAAAAAAAAAAAAAA", workspace=ws, font_size_mm=10.0)
 
 
 def test_shifted_workspace_offsets_the_result():
-    base = Workspace()
-    shifted = Workspace(x_min=10.0, x_max=190.0, y_min=20.0, y_max=170.0)
+    base = Workspace(x_min=0.0, x_max=180.0, y_min=0.0, y_max=150.0, z_up=-46.0, z_down=-50.0)
+    shifted = Workspace(x_min=10.0, x_max=190.0, y_min=20.0, y_max=170.0, z_up=-46.0, z_down=-50.0)
 
     plain = _layout("A", workspace=base, origin_x=5.0, origin_y=100.0)
     moved = _layout("A", workspace=shifted, origin_x=15.0, origin_y=120.0)

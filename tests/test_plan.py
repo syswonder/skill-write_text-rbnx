@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,11 +13,12 @@ from write_text.plan import (
     Workspace,
     dedupe,
     describe_plan,
+    resolve_workspace,
     validate_waypoints,
     WaypointSpec,
 )
 
-WS = Workspace()
+WS = Workspace(x_min=0.0, x_max=180.0, y_min=0.0, y_max=150.0, z_up=-46.0, z_down=-50.0)
 
 
 def _validate(points, **kwargs):
@@ -94,13 +96,47 @@ def test_dedupe_drops_consecutive_duplicates_only():
 
 def test_workspace_rejects_bad_pen_heights():
     with pytest.raises(PlanError, match="z_up"):
-        Workspace(z_up=-50.0, z_down=-46.0).validate()
-    with pytest.raises(PlanError, match="pen heights"):
-        Workspace(z_up=1.0, z_down=-50.0).validate()
+        Workspace(x_min=0.0, x_max=180.0, y_min=0.0, y_max=150.0, z_up=-50.0, z_down=-46.0).validate()
+    with pytest.raises(PlanError, match="z_up"):
+        Workspace(x_min=0.0, x_max=180.0, y_min=0.0, y_max=150.0, z_up=-50.0, z_down=-50.0).validate()
 
 
 def test_workspace_rejects_empty_rectangles():
     with pytest.raises(PlanError, match="x_max"):
-        Workspace(x_min=10.0, x_max=10.0).validate()
+        Workspace(x_min=10.0, x_max=10.0, y_min=0.0, y_max=150.0, z_up=-46.0, z_down=-50.0).validate()
     with pytest.raises(PlanError, match="y_max"):
-        Workspace(y_min=10.0, y_max=5.0).validate()
+        Workspace(x_min=0.0, x_max=180.0, y_min=10.0, y_max=5.0, z_up=-46.0, z_down=-50.0).validate()
+
+
+def test_resolve_workspace_keeps_configured_pen_heights():
+    # A request carrying the workcell z range (z_up=0, z_down=-50) must not
+    # override the pen heights from config/plotter.yaml.
+    req = SimpleNamespace(
+        x_min=0.0, x_max=180.0, y_min=0.0, y_max=150.0,
+        z_up=0.0, z_down=-50.0,
+    )
+    ws = resolve_workspace(req, WS)
+    assert (ws.x_min, ws.x_max, ws.y_min, ws.y_max) == (0.0, 180.0, 0.0, 150.0)
+    assert (ws.z_up, ws.z_down) == (WS.z_up, WS.z_down)
+
+
+def test_resolve_workspace_allows_smaller_xy_rectangle():
+    req = SimpleNamespace(
+        x_min=10.0, x_max=50.0, y_min=5.0, y_max=40.0,
+        z_up=-40.0, z_down=-45.0,
+    )
+    ws = resolve_workspace(req, WS)
+    assert (ws.x_min, ws.x_max, ws.y_min, ws.y_max) == (10.0, 50.0, 5.0, 40.0)
+    assert (ws.z_up, ws.z_down) == (WS.z_up, WS.z_down)
+
+
+def test_resolve_workspace_uses_fallback_for_zero_or_invalid_xy():
+    assert resolve_workspace(None, WS) is WS
+    zero = SimpleNamespace(
+        x_min=0.0, x_max=0.0, y_min=0.0, y_max=0.0, z_up=0.0, z_down=0.0,
+    )
+    assert resolve_workspace(zero, WS) is WS
+    malformed = SimpleNamespace(
+        x_min=10.0, x_max=5.0, y_min=0.0, y_max=10.0, z_up=0.0, z_down=-50.0,
+    )
+    assert resolve_workspace(malformed, WS) is WS

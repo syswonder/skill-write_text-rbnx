@@ -9,7 +9,8 @@ The geometry package (``write_text/geometry/text.py``) does the real work:
 
 This module only adapts the skill's ``Workspace`` / options to the
 geometry module's ``TextConfig`` and returns absolute ``(x, y, z)``
-waypoints ready for the primitive trajectory contract.
+waypoints; the caller sends them as one MCS ``move`` per point through
+the hdu_cass_plc primitive.
 
 Supported characters: ASCII ``A-Z a-z 0-9``, space, newline, and the
 hanzi in ``hanzi_data.py``. Punctuation is not in the font tables and
@@ -39,7 +40,7 @@ class TextOptions:
     workspace: Workspace = Workspace()
 
 
-def _sdk_config(options: TextOptions, width: float, height: float, origin_x: float):
+def _text_config(options: TextOptions, width: float, height: float, origin_x: float):
     try:
         cfg = text_module.TextConfig(
             font_size_mm=float(options.font_size_mm),
@@ -80,7 +81,7 @@ def layout_text(text: str, options: TextOptions) -> list[tuple[float, float, flo
             f"[{workspace.x_min}, {workspace.x_max}], got {options.origin_x}"
         )
 
-    cfg = _sdk_config(options, width, height, origin_x)
+    cfg = _text_config(options, width, height, origin_x)
     cursor = None
     if options.origin_y is not None:
         baseline = float(options.origin_y) - workspace.y_min

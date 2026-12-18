@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Validate laid-out waypoints before they reach the primitive.
 
-The geometry layer already produces pen-up/down waypoints:
+The vendored geometry layer already produces pen-up/down waypoints:
 
     each stroke: (x0, y0, z_up), (x0, y0, z_down), ... , (xlast, ylast, z_up)
 
@@ -15,9 +15,9 @@ before a hardware call:
   * enforce ``max_points``;
   * compute the bounding box returned by the MCP tools.
 
-Units are millimetres throughout. The drawable area and pen heights are
-provided by the plotter primitive; this module holds no machine-specific
-numbers.
+Units are millimetres throughout. The drawable area and pen heights come
+from the deployment's ``config/plotter.yaml`` (with the skill config as a
+fallback); this module holds no machine-specific numbers.
 """
 from __future__ import annotations
 
@@ -62,6 +62,38 @@ class Workspace:
 
     def contains(self, x: float, y: float) -> bool:
         return self.x_min <= x <= self.x_max and self.y_min <= y <= self.y_max
+
+def resolve_workspace(request_workspace, fallback: Workspace) -> Workspace:
+    """Merge an MCP workspace override with the configured workspace.
+
+    Only the x/y drawable rectangle can be overridden per call. Pen heights
+    (``z_up`` / ``z_down``) always come from ``fallback`` (loaded from
+    ``config/plotter.yaml``), so a caller cannot replace them with the
+    workcell z limits by passing a full workspace object.
+
+    ``request_workspace`` is the request's workspace dataclass (or ``None``).
+    An all-zero or malformed x/y rectangle means "use the configured
+    workspace".
+    """
+    if request_workspace is None:
+        return fallback
+    x_min = float(getattr(request_workspace, "x_min", 0.0))
+    x_max = float(getattr(request_workspace, "x_max", 0.0))
+    y_min = float(getattr(request_workspace, "y_min", 0.0))
+    y_max = float(getattr(request_workspace, "y_max", 0.0))
+    if x_max <= x_min or y_max <= y_min:
+        return fallback
+    workspace = Workspace(
+        x_min=x_min,
+        x_max=x_max,
+        y_min=y_min,
+        y_max=y_max,
+        z_up=fallback.z_up,
+        z_down=fallback.z_down,
+    )
+    workspace.validate()
+    return workspace
+
 
 
 @dataclass(frozen=True)

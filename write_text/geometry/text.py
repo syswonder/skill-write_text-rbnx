@@ -1,11 +1,10 @@
-"""单线笔画文字排版与书写。
+"""单线笔画文字排版。
 
 工作坐标：
     - 纸张左下角为 (0, 0)
     - +X 向右，+Y 向上
     - 默认从左上角开始写
-    - 落笔 z_down、抬笔 z_up（由调用方从 plotter primitive 传入）
-    - 写完回 HOME，即回到待机位
+    - 落笔 z_down、抬笔 z_up（由调用方从 config/plotter.yaml 传入）
 
 字形来源（两套，都是单线，共用同一条基线）：
 
@@ -17,21 +16,17 @@
 
 排版策略（一次 layout 内）：
     - 每行都从 origin_x_mm 起笔（默认 5 mm），换行只把基线减一个行高；
-    - 游标停在行尾，下次运行接着同一行写；--new-line 才落到下一行行首；
-    - 越界、放不下都在**发送 TCP 之前**抛异常，不会下发半截。
+    - 越界、放不下都在**规划阶段**抛异常，不会产生半截路径。
 
-本模块只做排版，不碰网络：下发由 RobonixClient（或 Robonix primitive）负责。
+本模块只做排版，不碰网络或文件；下发由 write_text/main.py 通过 hdu_cass_plc
+primitive 的逐点 MCS move 完成。
 
 """
 
 from __future__ import annotations
 
-import json
-import os
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 
 from . import hanzi_data
 from . import hershey_simplex as font
@@ -39,15 +34,9 @@ from . import hershey_simplex as font
 # ---------------------------------------------------------------------------
 # 配置 / 游标 / 异常
 # ---------------------------------------------------------------------------
-DEFAULT_STATE_PATH = Path.home() / ".robonix" / "writer_state.json"
-
 # 汉字墨迹普遍比大写字母最高点再高一点点（实测「年」最高 0.51 单位），
 # 排版留出的顶部余量用这个常量兜住。
 TOP_SAFETY_UNITS = 1.0
-
-# 调试钩子：layout_text 每落一个字前回调 (ch, 该字起点 x_mm, 基线 y_mm)。
-# None 表示不记录；CLI 的 --debug-lines 用它打印逐行首字坐标。
-emit_hook: Callable[[str, float, float], None] | None = None
 
 @dataclass
 class TextConfig:
@@ -55,20 +44,15 @@ class TextConfig:
     line_spacing: float = 1.5        # 行高 = font_size_mm * line_spacing
     letter_spacing_mm: float = 0.5   # 字间距
     space_advance_mm: float | None = None  # 空格宽度；None = 0.6 * font_size
-    # Drawable area, supplied by the caller from the primitive's drawable
-    # area; there are no machine-specific defaults here.
+    # Drawable area, supplied by the caller from config/plotter.yaml.
     work_width_mm: float = 0.0
     work_height_mm: float = 0.0
     margin_mm: float = 0.0
     origin_x_mm: float = 5.0         # 段落左边界（绝对 X）：每行首字的字格左边缘
     reset_y_mm: float | None = None  # reset 后文字块顶边的绝对 Y；None = 纸高 - margin
-    # Pen heights, supplied by the caller from the primitive's geometry contract.
+    # Pen heights, supplied by the caller from config/plotter.yaml.
     z_up: float = 0.0
     z_down: float = 0.0
-    vel: float = 20.0
-    acc: float = 300.0
-    dec: float = 300.0
-    jerk: float = 3000.0
 
     def validate(self) -> None:
         if self.work_width_mm <= 0 or self.work_height_mm <= 0:
@@ -274,8 +258,6 @@ def _emit_glyph(
     cfg: TextConfig,
     points: list[tuple[float, float, float]],
 ) -> None:
-    if emit_hook is not None:
-        emit_hook(ch, x0, baseline)
     scale = cfg.scale
     for stroke in _strokes(ch):
         world = [
@@ -321,7 +303,7 @@ def layout_text(
 ) -> tuple[list[tuple[float, float, float]], Cursor]:
     """把字符串排版成轨迹点，并返回新的游标。
 
-    自动换行在发送 TCP 之前完成；如果整体超出纸张，抛 ``TextOverflowError``。
+    自动换行在规划阶段完成；如果整体超出纸张，抛 ``TextOverflowError``。
     """
     cfg.validate()
     if cursor is None:
@@ -441,90 +423,3 @@ def text_to_waypoints(
 ) -> tuple[list[tuple[float, float, float]], Cursor]:
     """便捷入口：``layout_text`` 的别名。"""
     return layout_text(text, cfg or TextConfig(), cursor)
-
-
-# ---------------------------------------------------------------------------
-# 游标持久化
-# ---------------------------------------------------------------------------
-def load_cursor(path: str | os.PathLike | None, cfg: TextConfig) -> Cursor:
-    p = Path(path) if path is not None else DEFAULT_STATE_PATH
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        cur = Cursor(float(data["x_mm"]), float(data["y_mm"]))
-    except (OSError, ValueError, KeyError, TypeError):
-        return default_cursor(cfg)
-
-    # 状态文件里的位置明显越界时，回到默认起点
-    if not (0.0 <= cur.x_mm <= cfg.work_width_mm and 0.0 <= cur.y_mm <= cfg.work_height_mm):
-        return default_cursor(cfg)
-
-    # 基线高于默认首行基线时，首行字会顶出纸张（旧状态文件的纸张尺寸
-    # 比当前可绘区域更大时就会触发），同样回到默认起点。
-    if cur.y_mm > default_cursor(cfg).y_mm + 1e-6:
-        return default_cursor(cfg)
-    return cur
-
-
-def save_cursor(path: str | os.PathLike | None, cursor: Cursor) -> None:
-    p = Path(path) if path is not None else DEFAULT_STATE_PATH
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(cursor.to_dict(), ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, p)
-
-
-# ---------------------------------------------------------------------------
-# 高层写入器
-# ---------------------------------------------------------------------------
-class TextWriter:
-    """维护跨次运行的书写游标，并负责把文本写到 PLC。"""
-
-    def __init__(self, cfg: TextConfig | None = None, state_path=None, reset: bool = False):
-        self.cfg = cfg or TextConfig()
-        self.cfg.validate()
-        self.state_path = Path(state_path) if state_path is not None else DEFAULT_STATE_PATH
-        self.cursor = default_cursor(self.cfg) if reset else load_cursor(self.state_path, self.cfg)
-
-    def plan(self, text: str):
-        """只排版，不发 TCP；返回 (points, new_cursor)。"""
-        return layout_text(text, self.cfg, self.cursor)
-
-    def reset(self) -> Cursor:
-        self.cursor = default_cursor(self.cfg)
-        return self.cursor
-
-    def write(self, client, text: str, home: bool = True, next_line: bool = False):
-        """排版、下发、保存游标，并在最后执行 HOME。
-
-        next_line=False（默认）：游标停在本次文字的**行尾**，下一次运行接着
-            同一行继续写（右侧放不下时会自动换行到左边界）。
-        next_line=True：游标落到**下一行行首**，下一次运行从新的一行左边缘开始。
-        """
-        points, new_cursor = self.plan(text)
-
-        # 运动参数（速度/加减速）通过 SET_PARAM(6×f32) 下发；
-        # 抬笔/落笔高度不需要下发，z 已经编在下面的每个坐标里。
-        if points:
-            client.set_param(
-                self.cfg.vel,
-                self.cfg.acc,
-                self.cfg.dec,
-                self.cfg.jerk,
-                self.cfg.z_up,
-                self.cfg.z_down,
-            )
-            client.draw_waypoints(points)
-
-        # 默认停在行尾，下一次接着写；next_line=True 时才落到下一行行首。
-        next_cursor = (
-            Cursor(self.cfg.origin_x_mm, new_cursor.y_mm - self.cfg.line_height_mm)
-            if next_line
-            else new_cursor
-        )
-        self.cursor = next_cursor
-        save_cursor(self.state_path, next_cursor)
-
-        if home:
-            client.home()
-
-        return next_cursor

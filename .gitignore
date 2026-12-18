@@ -20,7 +20,13 @@ htmlcov/
 .venv/
 .env
 .env.*
+!.env.example
 .uv-sync.lock
 *.local.yaml
 
 .DS_Store
+# Local deployment config (copy from config/plotter.example.yaml).
+config/plotter.yaml
+
+# Editor settings.
+.vscode/

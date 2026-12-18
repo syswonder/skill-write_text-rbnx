@@ -1,24 +1,26 @@
 # SPDX-License-Identifier: MIT
 """write_text — MCP skill for writing text with an XYZ pen plotter.
 
-Owns ``robonix/skill/write_text/*``:
+Owns ``robonix/skill/write_text/write``:
 
-  * ``driver`` shared lifecycle contract for this skill.
-  * ``write``  text -> single-stroke layout -> waypoints.
+  * ``write`` — text -> single-stroke layout -> waypoints.
+
+Lifecycle uses the framework-provided shared ``robonix/lifecycle/driver``.
 
 The vendored geometry package (``write_text/geometry/text.py``) does all
-font work. This module orchestrates the plotter primitive over gRPC; it
-never touches the PLC or the TCP protocol.
+font work. This module orchestrates the hdu_cass_plc primitive over gRPC;
+it never touches the PLC or the TCP protocol.
 
 Image generation and image drawing live in ``skill-draw-rbnx``
-(``robonix/skill/plot/*``). Homing and global motion parameters are
-exposed by the plotter primitive (``robonix/primitive/plotter/{home,
-set_params}``) as MCP tools, so this skill never overwrites SET_PARAM.
+(``robonix/skill/draw/*``). Power control, homing, and diagnostics are
+exposed by the hdu_cass_plc primitive
+(``robonix/primitive/hdu_cass_plc/{power_on,power_off,home,get_state}``)
+as MCP tools; this skill only sends one MCS ``move`` per waypoint.
 
-Coordinate conventions come from the plotter primitive: millimetres, paper
-origin at the lower-left corner, +X right, +Y up. The drawable area and
-pen heights are read from ``robonix/primitive/plotter/geometry`` once on
-activation (falling back to the configured workspace).
+Coordinate conventions: millimetres, paper origin at the lower-left corner,
++X right, +Y up. The drawable area and pen heights are read from the
+deployment's ``config/plotter.yaml`` once on activation (falling back to the
+configured workspace).
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ from .plan import (  # noqa: E402
     PlanError,
     Workspace,
     describe_plan,
+    resolve_workspace,
     validate_waypoints,
 )
 from .primitive_client import (  # noqa: E402
@@ -123,10 +126,10 @@ def _parse_config(cfg: dict) -> SkillConfig:
         raise ValueError(
             f"workspace must be a mapping, got {type(raw_workspace).__name__}"
         )
-    # The workspace geometry (drawable area + pen heights) is authoritative
-    # in the plotter primitive and is fetched on activate. Config values are
+    # The workspace geometry (drawable area + pen heights) is read on
+    # activate from the deployment's config/plotter.yaml. Config values are
     # neutral placeholders (all-zero) and are NOT validated here; the real
-    # geometry replaces them once the primitive is reachable.
+    # geometry replaces them once config/plotter.yaml is loaded.
     workspace = Workspace(
         x_min=_num(raw_workspace, "x_min", 0.0),
         x_max=_num(raw_workspace, "x_max", 0.0),
@@ -138,7 +141,7 @@ def _parse_config(cfg: dict) -> SkillConfig:
 
     return SkillConfig(
         workspace=workspace,
-        font_size_mm=_num(cfg, "font_size_mm", 10.0, minimum=0.1),
+        font_size_mm=_num(cfg, "font_size_mm", 10.0, minimum=2.0),
         line_spacing=_num(cfg, "line_spacing", 1.5, minimum=1.0),
         letter_spacing_mm=_num(cfg, "letter_spacing_mm", 0.5, minimum=0.0),
         origin_x=_num(cfg, "origin_x", 5.0),
@@ -168,26 +171,9 @@ def _client() -> PrimitiveClient:
 
 # ── request -> plan ──────────────────────────────────────────────────
 def _workspace_from_request(req, fallback: Workspace) -> Workspace:
-    raw = getattr(req, "workspace", None)
-    if raw is None:
-        return fallback
-    x_min = float(raw.x_min)
-    x_max = float(raw.x_max)
-    y_min = float(raw.y_min)
-    y_max = float(raw.y_max)
-    # Default (all-zero) or malformed rectangles mean "use config".
-    if x_max <= x_min or y_max <= y_min:
-        return fallback
-    z_up = float(raw.z_up)
-    z_down = float(raw.z_down)
-    if z_up <= z_down:
-        z_up, z_down = fallback.z_up, fallback.z_down
-    workspace = Workspace(
-        x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max,
-        z_up=z_up, z_down=z_down,
-    )
-    workspace.validate()
-    return workspace
+    # Only the x/y rectangle can be overridden per call; pen heights always
+    # come from config/plotter.yaml (fallback). See resolve_workspace().
+    return resolve_workspace(getattr(req, "workspace", None), fallback)
 
 
 def _options_from_request(config: SkillConfig, req) -> TextOptions:
@@ -260,15 +246,18 @@ def write_text(req: WriteText_Request) -> WriteText_Response:
     """Write text on paper with the XYZ pen plotter.
 
     Supports uppercase/lowercase English letters, digits, spaces, newlines,
-    and the 3755 common Chinese characters in the vendored stroke table. Punctuation
-    is not supported by the single-stroke font and returns an error. Use
-    '\\n' for multiple lines. Sizes and coordinates are millimetres; the
-    drawable area and pen heights are provided by the plotter primitive.
+    and the 3755 common Chinese characters in the vendored stroke table.
+    Punctuation is not supported by the single-stroke font and returns an
+    error. Use '\\n' for multiple lines. Sizes and coordinates are
+    millimetres; the drawable area and pen heights come from the deployment's
+    config/plotter.yaml. A supplied workspace overrides only the drawable x/y
+    rectangle; pen heights always come from config/plotter.yaml.
 
-    Set dry_run=true to preview the waypoint count and bounding box without
-    moving the machine. Use this for any request to write, sign, label, or
-    print text. Image generation and drawing are separate tools in the
-    image skill.
+    Numeric fields use 0 (or <= 0 for origin_y) as "use the configured
+    default". Set dry_run=true to preview the waypoint count and bounding box
+    without moving the machine; auto_home=true moves home after a successful
+    write (or enable auto_home in config). Image generation and drawing are
+    separate tools in the draw skill (skill-draw-rbnx).
     """
     started = time.monotonic()
     text = str(req.text or "")
@@ -368,7 +357,7 @@ def init(cfg: dict):
 
 @write_text_skill.on_activate
 def activate():
-    """INACTIVE -> ACTIVE. Resolve the plotter primitive endpoints."""
+    """INACTIVE -> ACTIVE. Resolve the hdu_cass_plc primitive endpoints."""
     config = _state["config"]
     if config is None:
         return Err("skill was not initialized")
@@ -402,7 +391,7 @@ def activate():
             ),
         )
         log.info(
-            "geometry from primitive: x_max=%.1f y_max=%.1f z_up=%.2f z_down=%.2f",
+            "geometry from config/plotter.yaml: x_max=%.1f y_max=%.1f z_up=%.2f z_down=%.2f",
             geo.x_max, geo.y_max, geo.z_up, geo.z_down,
         )
     except Exception as exc:  # noqa: BLE001 - activation must never raise
@@ -417,12 +406,12 @@ def activate():
         else:
             log.error(
                 "geometry unavailable and no workspace configured; "
-                "drawing will fail until one is set: %s", exc,
+                "writing will fail until one is set: %s", exc,
             )
     _state["active"] = True
     log.info(
-        "activated: trajectory=%s home=%s",
-        bindings["trajectory"].endpoint,
+        "activated: move=%s home=%s",
+        bindings["move"].endpoint,
         bindings["home"].endpoint,
     )
     return Ok()

@@ -1,6 +1,6 @@
 # Write Chinese/English text with the plotter pen.
 #
-# Units: mm, mm/s, mm/s^2, mm/s^3.
+# Units: millimetres (coordinates) and degrees where applicable.
 #
 # Numeric defaults use "unset" sentinels so the skill config wins:
 #   * font_size_mm <= 0      -> config
@@ -15,18 +15,17 @@
 # configured default" sentinel for every numeric option above. To request an
 # explicit zero spacing/origin, set that value in the skill config.
 #
-# Leave workspace.x_max <= workspace.x_min (the default) to use the
-# configured workspace. When supplied, workspace.z_up <= z_down falls
-# back to the configured pen heights.
+# Leave workspace.x_max <= workspace.x_min (the default) or workspace.y_max
+# <= workspace.y_min to use the configured workspace. When supplied, only its
+# x/y rectangle is used; pen heights always come from config/plotter.yaml.
 #
 # Supported characters: ASCII A-Z a-z 0-9, space, newline, and the 3755
 # GB2312 level-1 hanzi in the vendored single-stroke font. Punctuation is
 # not in the font and returns success=false.
 #
-# The global motion profile (velocity/acceleration/deceleration/jerk,
-# pen heights) is owned by the plotter primitive and is not a parameter
-# here: change it with plotter_set_params. This tool never calls
-# SET_PARAM, so user-selected values persist across writes.
+# Pen heights come from config/plotter.yaml; the hdu_cass_plc primitive
+# has no velocity/acceleration parameter (PLC-side constants). This tool
+# only sends one MCS move per waypoint.
 string  text
 float64 font_size_mm
 float64 line_spacing

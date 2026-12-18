@@ -1,12 +1,13 @@
 # Rectangular drawing workspace in machine millimetres.
 #
-# Paper frame: x 0..180, y 0..150, +X right, +Y up. Machine zero (0,0,0)
-# sits 50 mm above the paper's lower-left corner, so the paper surface is
-# z = -50, pen-down z = -50 and pen-up z = -46.
+# Paper frame: the drawable rectangle is configured in the deployment's
+# config/plotter.yaml (x minimum..maximum, y minimum..maximum, +X right, +Y
+# up). Pen-up / pen-down heights also come from config/plotter.yaml.
 #
-# All-zero x/y bounds mean "use the skill config". z_up <= z_down falls
-# back to the configured pen heights. Heights must satisfy
-# -50 <= z_down < z_up <= 0.
+# A call may pass workspace to override only the drawable x/y rectangle.
+# All-zero or invalid x/y bounds mean "use the configured workspace".
+# z_up/z_down are kept for wire compatibility but ignored: pen heights
+# always come from config/plotter.yaml.
 float64 x_min
 float64 x_max
 float64 y_min
